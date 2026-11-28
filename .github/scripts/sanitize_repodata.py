@@ -317,6 +317,35 @@ def prune_orphans(binpkgs_dir: pathlib.Path, arch: str, delete_remote: bool = Tr
                         pass
             pruned_count += 1
 
+    # Detectar y purgar firmas huérfanas (.sig2 / .sig) sin .xbps asociado o obsoletas
+    sig_files = list(binpkgs_dir.glob(f"*.{arch}.xbps.sig2")) + list(binpkgs_dir.glob(f"*.{arch}.xbps.sig"))
+    for sf in sorted(sig_files):
+        base_xbps_name = sf.name.rsplit(".", 1)[0]
+        m = re.match(rf"^(.+)-([^-]+_[0-9]+)\.{re.escape(arch)}\.xbps$", base_xbps_name)
+        if not m:
+            continue
+        pname, pver = m.group(1), m.group(2)
+        pkgver = f"{pname}-{pver}"
+        base_xbps_path = sf.with_name(base_xbps_name)
+
+        if pkgver not in valid_pkgvers or not base_xbps_path.is_file():
+            print(f"🗑️ [PODA GLOBAL] Firma huérfana/obsoleta detectada: {sf.name}")
+            try:
+                sf.unlink()
+            except Exception as e:
+                print(f"WARN: Error al borrar firma local {sf}: {e}")
+            if can_delete_remote:
+                try:
+                    subprocess.run(
+                        ["gh", "release", "delete-asset", repo_tag, sf.name, "--yes", "--repo", gh_repo],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            pruned_count += 1
+
     print(f"[PODA GLOBAL] ✅ Total de archivos obsoletos podados: {pruned_count}")
     return pruned_count
 

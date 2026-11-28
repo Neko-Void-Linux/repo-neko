@@ -19,7 +19,7 @@ jobs:
         run: |
           xbps-install -Syu --repository=https://repo-de.voidlinux.org/current/ xbps
           xbps-install -Suyd --repository=https://repo-de.voidlinux.org/current/
-          xbps-install -y --repository=https://repo-de.voidlinux.org/current/ wget nodejs ca-certificates ntp git base-devel xtools sudo rsync openssh sshpass python3 python3-pip tar
+          xbps-install -y --repository=https://repo-de.voidlinux.org/current/ wget nodejs ca-certificates ntp git base-devel xtools sudo rsync openssh sshpass openssl python3 python3-pip tar github-cli
           
           python3 -m pip install -U "huggingface_hub[cli]" --break-system-packages
           
@@ -48,8 +48,54 @@ jobs:
           chown -R builder:builder /tmp/void-packages
 
       - name: Build package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          mkdir -p /var/db/xbps/keys
+          gh release download stable --dir /tmp/keys --pattern "*.plist" --repo "${{ github.repository }}" 2>/dev/null || \
+          gh release download stable --dir /tmp/keys --pattern "*.plist" --repo Neko-Void-Linux/repo-neko 2>/dev/null || true
+          for k in /tmp/keys/*.plist; do
+            [ -f "$k" ] || continue
+            bname=$(basename "$k")
+            colon_name=$(echo "$bname" | sed -r 's/\./:/g' | sed 's/:plist$/.plist/')
+            cp -f "$k" "/var/db/xbps/keys/$bname"
+            cp -f "$k" "/var/db/xbps/keys/$colon_name"
+          done
+          if [ -n "${{ secrets.XBPS_PRIVATE_KEY }}" ]; then
+            echo "${{ secrets.XBPS_PRIVATE_KEY }}" > /tmp/privkey.pem
+            chmod 600 /tmp/privkey.pem
+            openssl pkey -in /tmp/privkey.pem -pubout -out /tmp/pub.pem 2>/dev/null || true
+            if [ -f /tmp/pub.pem ]; then
+              kh=$(ssh-keygen -i -m PKCS8 -f /tmp/pub.pem | ssh-keygen -lf - -E md5 2>/dev/null || true)
+              fp=$(echo "$kh" | awk '{print $2}' | sed 's/^MD5://')
+              if [ -n "$fp" ]; then
+                printf '%s\n' \
+                  '<?xml version="1.0" encoding="UTF-8"?>' \
+                  '<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+                  '<plist version="1.0">' \
+                  '<dict>' \
+                  '<key>public-key</key>' \
+                  '<data>' > "/var/db/xbps/keys/${fp}.plist"
+                sed -e '1d' -e '$d' /tmp/pub.pem >> "/var/db/xbps/keys/${fp}.plist"
+                printf '%s\n' \
+                  '</data>' \
+                  '<key>public-key-size</key>' \
+                  '<integer>4096</integer>' \
+                  '<key>signature-by</key>' \
+                  '<string>javierc</string>' \
+                  '</dict>' \
+                  '</plist>' >> "/var/db/xbps/keys/${fp}.plist"
+                chmod 644 "/var/db/xbps/keys/${fp}.plist"
+              fi
+              rm -f /tmp/pub.pem
+            fi
+            rm -f /tmp/privkey.pem
+          fi
+
           su - builder -c "cd /tmp/void-packages && ./xbps-src binary-bootstrap"
+          mkdir -p /tmp/void-packages/masterdir-x86_64/var/db/xbps/keys
+          cp -f /var/db/xbps/keys/*.plist /tmp/void-packages/masterdir-x86_64/var/db/xbps/keys/ 2>/dev/null || true
+          chown -R builder:builder /tmp/void-packages/masterdir-x86_64/var/db/xbps/keys
           su - builder -c "cd /tmp/void-packages && ./xbps-src pkg Neko-Update"
           su - builder -c "cd /tmp/void-packages && ./xbps-src pkg neko-backgrounds"
           su - builder -c "cd /tmp/void-packages && ./xbps-src pkg neko-icons"
@@ -64,14 +110,18 @@ jobs:
           if ls *.xbps 1> /dev/null 2>&1; then
             if [ -n "${{ secrets.XBPS_PRIVATE_KEY }}" ]; then
               echo "${{ secrets.XBPS_PRIVATE_KEY }}" > /tmp/privkey.pem
+              chmod 600 /tmp/privkey.pem
               xbps-rindex --sign-pkg --privkey /tmp/privkey.pem *.xbps
               xbps-rindex -a *.xbps
+              python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --post --dir . --arch x86_64 || true
               xbps-rindex --sign --signedby "javierc" --privkey /tmp/privkey.pem .
               rm -f /tmp/privkey.pem
             else
               echo "Sin clave privada XBPS_PRIVATE_KEY, generando índice repodata sin firmar..."
               xbps-rindex -a *.xbps
+              python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --post --dir . --arch x86_64 || true
             fi
+            python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --verify --dir . --arch x86_64
           else
             echo "No se encontraron paquetes .xbps compilados."
             exit 1

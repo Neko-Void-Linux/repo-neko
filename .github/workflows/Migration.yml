@@ -43,7 +43,7 @@ jobs:
         run: |
           xbps-install -Syu --repository=https://repo-de.voidlinux.org/current/ xbps
           xbps-install -Suyd --repository=https://repo-de.voidlinux.org/current/
-          xbps-install -y --repository=https://repo-de.voidlinux.org/current/ wget nodejs ca-certificates ntp git base-devel xtools sudo rsync openssh sshpass python3 python3-pip tar curl jq github-cli
+          xbps-install -y --repository=https://repo-de.voidlinux.org/current/ wget nodejs ca-certificates ntp git base-devel xtools sudo rsync openssh sshpass openssl python3 python3-pip tar curl jq github-cli
           
           python3 -m pip install -U "huggingface_hub[cli]" --break-system-packages
           
@@ -90,14 +90,59 @@ jobs:
             echo "Advertencia: El release stable no existe o está vacío. Se creará en el paso de despliegue."
           fi
 
-      - name: Fix permissions for builder
-        run: chown -R builder:builder /tmp/void-packages
-        
+      - name: Fix permissions and pre-install pubkeys
+        run: |
+          set -e
+          mkdir -p /var/db/xbps/keys
+          shopt -s nullglob
+          for k in /tmp/void-packages/hostdir/binpkgs/*.plist; do
+            bname=$(basename "$k")
+            colon_name=$(echo "$bname" | sed -r 's/\./:/g' | sed 's/:plist$/.plist/')
+            cp -f "$k" "/var/db/xbps/keys/$bname"
+            cp -f "$k" "/var/db/xbps/keys/$colon_name"
+          done
+          shopt -u nullglob
+          if [ -n "${{ secrets.XBPS_PRIVATE_KEY }}" ]; then
+            echo "${{ secrets.XBPS_PRIVATE_KEY }}" > /tmp/privkey.pem
+            chmod 600 /tmp/privkey.pem
+            openssl pkey -in /tmp/privkey.pem -pubout -out /tmp/pub.pem 2>/dev/null || true
+            if [ -f /tmp/pub.pem ]; then
+              kh=$(ssh-keygen -i -m PKCS8 -f /tmp/pub.pem | ssh-keygen -lf - -E md5 2>/dev/null || true)
+              fp=$(echo "$kh" | awk '{print $2}' | sed 's/^MD5://')
+              if [ -n "$fp" ]; then
+                printf '%s\n' \
+                  '<?xml version="1.0" encoding="UTF-8"?>' \
+                  '<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+                  '<plist version="1.0">' \
+                  '<dict>' \
+                  '<key>public-key</key>' \
+                  '<data>' > "/var/db/xbps/keys/${fp}.plist"
+                sed -e '1d' -e '$d' /tmp/pub.pem >> "/var/db/xbps/keys/${fp}.plist"
+                printf '%s\n' \
+                  '</data>' \
+                  '<key>public-key-size</key>' \
+                  '<integer>4096</integer>' \
+                  '<key>signature-by</key>' \
+                  '<string>javierc</string>' \
+                  '</dict>' \
+                  '</plist>' >> "/var/db/xbps/keys/${fp}.plist"
+                chmod 644 "/var/db/xbps/keys/${fp}.plist"
+              fi
+            fi
+            rm -f /tmp/privkey.pem /tmp/pub.pem
+          fi
+          python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --pre --dir /tmp/void-packages/hostdir/binpkgs --arch x86_64 || true
+          chown -R builder:builder /tmp/void-packages
+
       - name: Build package
+        id: build
         if: ${{ !inputs.sync_only && inputs.packages != '' }}
         shell: bash
         run: |
           su - builder -c "cd /tmp/void-packages && ./xbps-src binary-bootstrap"
+          mkdir -p /tmp/void-packages/masterdir-x86_64/var/db/xbps/keys
+          cp -f /var/db/xbps/keys/*.plist /tmp/void-packages/masterdir-x86_64/var/db/xbps/keys/ 2>/dev/null || true
+          chown -R builder:builder /tmp/void-packages/masterdir-x86_64/var/db/xbps/keys
           IFS=',' read -ra PKGS <<< "${{ inputs.packages }}"
           FAILED=()
           for pkg in "${PKGS[@]}"; do
@@ -116,32 +161,40 @@ jobs:
             echo "=========================================="
             echo "Aviso: Fallaron ${#FAILED[@]} paquetes: ${FAILED[*]}"
             echo "=========================================="
+            echo "failed=${FAILED[*]}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Sign packages and index
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          REPO_TAG: stable
         run: |
-          echo "${{ secrets.XBPS_PRIVATE_KEY }}" > /tmp/privkey.pem
+          set -e
           cd /tmp/void-packages/hostdir/binpkgs
-          
-          # Limpieza de firmas antiguas para evitar conflictos
-          rm -f x86_64-repodata
-          rm -f *.sig2
-          rm -f *.sig
-          
+
+          # Limpieza de índice/firmas antiguas para reindexación íntegra
+          rm -f *-repodata* *.sig2 *.sig
+
           if ls *.xbps 1> /dev/null 2>&1; then
             if [ -n "${{ secrets.XBPS_PRIVATE_KEY }}" ]; then
               echo "${{ secrets.XBPS_PRIVATE_KEY }}" > /tmp/privkey.pem
+              chmod 600 /tmp/privkey.pem
               echo "Firmando paquetes .xbps..."
               xbps-rindex --sign-pkg --privkey /tmp/privkey.pem *.xbps
               xbps-rindex -a *.xbps
-              
+              python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --post --dir . --arch x86_64 || true
+
               echo "Firmando índice del repositorio..."
               xbps-rindex --sign --signedby "javierc" --privkey /tmp/privkey.pem .
               rm -f /tmp/privkey.pem
             else
               echo "Sin clave privada XBPS_PRIVATE_KEY, generando índice repodata sin firmar..."
               xbps-rindex -a *.xbps
+              python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --post --dir . --arch x86_64 || true
             fi
+            python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --prune-orphans --dir . --arch x86_64 || true
+            python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --verify --dir . --arch x86_64
           else
             echo "No se encontraron paquetes .xbps para firmar."
           fi
@@ -201,3 +254,9 @@ jobs:
             tar -czvf /tmp/neko-packages.tar.gz .
             hf upload arepaconcafe/repo /tmp/neko-packages.tar.gz test-$VERSION.tar.gz --repo-type dataset
           fi
+
+      - name: Fail if Any Package Build Failed
+        if: steps.build.outputs.failed != ''
+        run: |
+          echo "::error::One or more packages failed to build: ${{ steps.build.outputs.failed }}"
+          exit 1

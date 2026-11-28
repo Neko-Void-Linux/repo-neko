@@ -591,15 +591,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          failed="${{ steps.build.outputs.failed }}"
-          if [ -n "$failed" ]; then
-            echo "::error::Los siguientes paquetes fallaron en la compilación:$failed"
-            echo "Nota: Todos los demás paquetes que compilaron con éxito ya fueron publicados y están en el release."
-            exit 1
-          fi
-
           if [ "${{ inputs.prune }}" != "false" ]; then
-            echo "Ejecutando poda global de versiones obsoletas y binarios huérfanos..."
+            echo "Ejecutando poda global de versiones obsoletas y binarios/firmas huérfanos..."
             python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" \
               --prune-orphans \
               --dir void-packages/hostdir/binpkgs \
@@ -611,3 +604,10 @@ jobs:
             --verify \
             --dir void-packages/hostdir/binpkgs \
             --arch "$ARCH"
+
+          failed="${{ steps.build.outputs.failed }}"
+          if [ -n "$failed" ]; then
+            echo "::error::Los siguientes paquetes fallaron en la compilación:$failed"
+            echo "Nota: Todos los demás paquetes que compilaron con éxito ya fueron publicados y están en el release."
+            exit 1
+          fi
