@@ -71,51 +71,101 @@ jobs:
             sshpass -e rsync -avz -e "ssh -o StrictHostKeyChecking=no" ${SFTP_USER}@frs.sourceforge.net:/home/frs/project/neko-void/repo/musl/ . || echo "Advertencia: Fallo al descargar desde SF."
           else
             echo "Descargando estado base desde GitHub Releases (packages)..."
-            gh release download packages --dir . --pattern "*" || echo "Advertencia: El release packages no existe o está vacío. Se creará en el paso de despliegue."
+            gh release download packages --dir . --pattern "*" --repo "${{ github.repository }}" 2>/dev/null || \
+            gh release download packages --dir . --pattern "*" --repo Neko-Void-Linux/repo-neko 2>/dev/null || \
+            echo "Advertencia: El release packages no existe o está vacío. Se creará en el paso de despliegue."
           fi
-          rm -f *repodata
-          rm -f *.sig2
-          rm -f *.sig
-          
+          rm -f *-repodata* *.sig2 *.sig
 
       - name: Build and Sign packages in Void Musl Container
+        id: build
         env:
           XBPS_PRIVKEY: ${{ secrets.XBPS_PRIVATE_KEY }}
+          SIGNED_BY: ${{ secrets.SIGNED_BY || 'javierc <SrDicov@gmail.com>' }}
         run: |
-          echo "$XBPS_PRIVKEY" > /tmp/void-packages/privkey.pem
-          
+          if [ -n "$XBPS_PRIVKEY" ]; then
+            echo "$XBPS_PRIVKEY" > /tmp/void-packages/privkey.pem
+            chmod 600 /tmp/void-packages/privkey.pem
+          else
+            : > /tmp/void-packages/privkey.pem
+          fi
+
           # Creamos un script que se ejecutará dentro del contenedor de Docker
           cat << 'EOF' > /tmp/void-packages/build.sh
           # 1. Instalar dependencias esenciales y bash
           xbps-install -Syu xbps && xbps-install -Syu
-          xbps-install -y base-devel xtools tar gcc make shadow util-linux bash
+          xbps-install -y base-devel xtools tar gcc make shadow util-linux bash python3 openssl openssh
 
           useradd -m builder
           chown -R builder:builder /void-packages
+
+          mkdir -p /var/db/xbps/keys
+          for k in /void-packages/hostdir/binpkgs/*.plist; do
+            [ -f "$k" ] || continue
+            bname=$(basename "$k")
+            colon_name=$(echo "$bname" | sed -r 's/\./:/g' | sed 's/:plist$/.plist/')
+            cp -f "$k" "/var/db/xbps/keys/$bname"
+            cp -f "$k" "/var/db/xbps/keys/$colon_name"
+          done
+          if [ -s /void-packages/privkey.pem ]; then
+            openssl pkey -in /void-packages/privkey.pem -pubout -out /tmp/pub.pem 2>/dev/null || true
+            if [ -f /tmp/pub.pem ]; then
+              kh=$(ssh-keygen -i -m PKCS8 -f /tmp/pub.pem | ssh-keygen -lf - -E md5 2>/dev/null || true)
+              fp=$(echo "$kh" | awk '{print $2}' | sed 's/^MD5://')
+              if [ -n "$fp" ]; then
+                printf '%s\n' \
+                  '<?xml version="1.0" encoding="UTF-8"?>' \
+                  '<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+                  '<plist version="1.0">' \
+                  '<dict>' \
+                  '<key>public-key</key>' \
+                  '<data>' > "/var/db/xbps/keys/${fp}.plist"
+                sed -e '1d' -e '$d' /tmp/pub.pem >> "/var/db/xbps/keys/${fp}.plist"
+                printf '%s\n' \
+                  '</data>' \
+                  '<key>public-key-size</key>' \
+                  '<integer>4096</integer>' \
+                  '<key>signature-by</key>' \
+                  "<string>${SIGNED_BY:-javierc}</string>" \
+                  '</dict>' \
+                  '</plist>' >> "/var/db/xbps/keys/${fp}.plist"
+                chmod 644 "/var/db/xbps/keys/${fp}.plist"
+              fi
+              rm -f /tmp/pub.pem
+            fi
+          fi
+          python3 /void-packages/.github/scripts/sanitize_repodata.py --pre --dir /void-packages/hostdir/binpkgs --arch x86_64-musl || true
 
           # 2. Usar bash para procesar los arrays y la lógica de compilación
           bash -c '
             SYNC_ONLY="$1"
             PACKAGES="$2"
+            FAILED_FILE="/void-packages/failed_pkgs"
+            rm -f "$FAILED_FILE"
 
             if [ "$SYNC_ONLY" != "true" ] && [ -n "$PACKAGES" ]; then
               chroot --userspec=builder:builder / bash -c "cd /void-packages && ./xbps-src binary-bootstrap"
-              
+              mkdir -p /void-packages/masterdir-x86_64-musl/var/db/xbps/keys
+              cp -f /var/db/xbps/keys/*.plist /void-packages/masterdir-x86_64-musl/var/db/xbps/keys/ 2>/dev/null || true
+              chown -R builder:builder /void-packages/masterdir-x86_64-musl/var/db/xbps/keys
+
               # Procesar la lista de paquetes separada por comas
               IFS="," read -ra PKGS <<< "$PACKAGES"
               for pkg in "${PKGS[@]}"; do
-                # Eliminar espacios en blanco
                 pkg=$(echo "$pkg" | xargs)
                 if [ -n "$pkg" ]; then
                   echo "Compilando paquete: $pkg"
-                  chroot --userspec=builder:builder / bash -c "cd /void-packages && ./xbps-src pkg $pkg"
+                  if ! chroot --userspec=builder:builder / bash -c "cd /void-packages && ./xbps-src pkg $pkg"; then
+                    echo "ERROR: Falló la compilación de $pkg"
+                    echo "$pkg" >> "$FAILED_FILE"
+                  fi
                 fi
               done
             else
               echo "Saltando compilación o no se especificaron paquetes."
             fi
 
-            # 3. Firmar paquetes
+            # 3. Firmar e indexar paquetes
             cd /void-packages/hostdir/binpkgs
             if ls *.xbps 1> /dev/null 2>&1; then
               if [ -s /void-packages/privkey.pem ]; then
@@ -123,12 +173,13 @@ jobs:
                 xbps-rindex --sign-pkg --privkey /void-packages/privkey.pem *.xbps
                 xbps-rindex -a *.xbps
                 python3 /void-packages/.github/scripts/sanitize_repodata.py --post --dir . --arch x86_64-musl || true
-                xbps-rindex --sign --signedby "javierc" --privkey /void-packages/privkey.pem .
+                xbps-rindex --sign --signedby "${SIGNED_BY:-javierc}" --privkey /void-packages/privkey.pem .
               else
                 echo "Clave privada no provista, generando repodata sin firmar..."
                 xbps-rindex -a *.xbps
                 python3 /void-packages/.github/scripts/sanitize_repodata.py --post --dir . --arch x86_64-musl || true
               fi
+              python3 /void-packages/.github/scripts/sanitize_repodata.py --verify --dir . --arch x86_64-musl
             else
               echo "No se encontraron paquetes .xbps para procesar."
             fi
@@ -139,12 +190,16 @@ jobs:
 
           # Ejecutamos el contenedor mapeando el directorio e invocando el script creado
           docker run --rm --privileged \
+            -e SIGNED_BY="$SIGNED_BY" \
             -v /tmp/void-packages:/void-packages \
             ghcr.io/void-linux/void-musl:latest \
             /bin/sh /void-packages/build.sh "${{ inputs.sync_only }}" "${{ inputs.packages }}"
-          
+
           # Limpieza
           sudo rm -f /tmp/void-packages/privkey.pem
+          if [ -s /tmp/void-packages/failed_pkgs ]; then
+            echo "failed=$(tr '\n' ' ' < /tmp/void-packages/failed_pkgs | xargs)" >> "$GITHUB_OUTPUT"
+          fi
           
       - name: Deploy to GitHub Release
         env:
@@ -187,3 +242,9 @@ jobs:
             echo "Sincronizando hacia SourceForge /repo/musl/..."
             sshpass -e rsync -avz --delete -e "ssh -o StrictHostKeyChecking=no" ./ ${SFTP_USER}@frs.sourceforge.net:/home/frs/project/neko-void/repo/musl/
           fi
+
+      - name: Fail if Any Package Build Failed
+        if: steps.build.outputs.failed != ''
+        run: |
+          echo "::error::One or more musl packages failed to build: ${{ steps.build.outputs.failed }}"
+          exit 1
