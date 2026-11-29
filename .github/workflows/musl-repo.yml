@@ -51,12 +51,12 @@ jobs:
           cp -rf /tmp/srcpkgs/* /tmp/void-packages/srcpkgs/
           mkdir -p /tmp/void-packages/.github/scripts
           cp -rf .github/scripts/* /tmp/void-packages/.github/scripts/
-          echo "#nnothing" >> /tmp/void-packages/common/build-style/none.sh
-          cat << 'EOF' >> /tmp/void-packages/common/shlibs
-          libscenefx-0.5.so scenefx-nk-0.5_1
-          libQt6Pas.so.6 libqt6pas-6.2.10_1
-          libcrypto.so.1.1 libssl1.1-1.1.1w_1
-          EOF
+          echo "#nothing" >> /tmp/void-packages/common/build-style/none.sh
+          printf '%s\n' \
+            'libscenefx-0.5.so scenefx-nk-0.5_1' \
+            'libQt6Pas.so.6 libqt6pas-6.2.10_1' \
+            'libcrypto.so.1.1 libssl1.1-1.1.1w_1' \
+            'liblsfg-vk-layer.so lsfg-vk-2026.2.0.0_1' >> /tmp/void-packages/common/shlibs
 
       - name: Download existing repo
         env:
@@ -110,27 +110,11 @@ jobs:
           if [ -s /void-packages/privkey.pem ]; then
             openssl pkey -in /void-packages/privkey.pem -pubout -out /tmp/pub.pem 2>/dev/null || true
             if [ -f /tmp/pub.pem ]; then
-              kh=$(ssh-keygen -i -m PKCS8 -f /tmp/pub.pem | ssh-keygen -lf - -E md5 2>/dev/null || true)
-              fp=$(echo "$kh" | awk '{print $2}' | sed 's/^MD5://')
-              if [ -n "$fp" ]; then
-                printf '%s\n' \
-                  '<?xml version="1.0" encoding="UTF-8"?>' \
-                  '<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-                  '<plist version="1.0">' \
-                  '<dict>' \
-                  '<key>public-key</key>' \
-                  '<data>' > "/var/db/xbps/keys/${fp}.plist"
-                sed -e '1d' -e '$d' /tmp/pub.pem >> "/var/db/xbps/keys/${fp}.plist"
-                printf '%s\n' \
-                  '</data>' \
-                  '<key>public-key-size</key>' \
-                  '<integer>4096</integer>' \
-                  '<key>signature-by</key>' \
-                  "<string>${SIGNED_BY:-javierc}</string>" \
-                  '</dict>' \
-                  '</plist>' >> "/var/db/xbps/keys/${fp}.plist"
-                chmod 644 "/var/db/xbps/keys/${fp}.plist"
-              fi
+              python3 /void-packages/.github/scripts/sanitize_repodata.py \
+                --write-pubkey \
+                --pubkey-file /tmp/pub.pem \
+                --signed-by "${SIGNED_BY:-javierc}" \
+                --install-dir /var/db/xbps/keys || true
               rm -f /tmp/pub.pem
             fi
           fi

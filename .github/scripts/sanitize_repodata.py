@@ -9,20 +9,25 @@ Modos:
   --post   : Ejecutado tras xbps-rindex -a y antes de firmar. Si xbps-rindex desvió paquetes a
              stage.plist por Inconsistent shlibs, los promueve a index.plist, purga shlibs espurias
              y elimina stage.plist para que xbps-rindex --sign firme un índice 100% íntegro.
-  --verify : Ejecutado en Control de Calidad Final. Verifica que stage.plist NO exista en el repodata
-             y que los paquetes .xbps locales estén registrados en index.plist con la versión correcta.
+  --verify       : Ejecutado en Control de Calidad Final. Verifica que stage.plist NO exista en el repodata
+                   y que los paquetes .xbps locales estén registrados en index.plist con la versión correcta.
+  --write-pubkey : Genera <md5_fingerprint>.plist en formato XML/PEM válido de XBPS desde una clave pública PEM.
 """
 
 import argparse
+import base64
+import hashlib
 import io
 import os
 import pathlib
 import plistlib
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import tarfile
-from typing import Dict, Optional, Set
+from typing import Dict, Optional, Set, Tuple
 
 FORBIDDEN_BASE_SHLIBS: Set[str] = {
     "libc.so.6",
@@ -350,6 +355,136 @@ def prune_orphans(binpkgs_dir: pathlib.Path, arch: str, delete_remote: bool = Tr
     return pruned_count
 
 
+def rsa_pubkey_fingerprint(pub_bytes: bytes) -> Optional[Tuple[str, int]]:
+    """Calcula fingerprint MD5 RFC 4253 / XBPS y bits desde una clave pública RSA PKCS#8 PEM."""
+    try:
+        lines = [
+            ln.strip()
+            for ln in pub_bytes.splitlines()
+            if ln.strip() and not ln.startswith(b"-----")
+        ]
+        spki_der = base64.b64decode(b"".join(lines))
+
+        def read_tlv(buf: bytes, pos: int) -> Tuple[int, bytes, int]:
+            tag = buf[pos]
+            pos += 1
+            length = buf[pos]
+            pos += 1
+            if length & 0x80:
+                nbytes = length & 0x7F
+                length = int.from_bytes(buf[pos:pos + nbytes], "big")
+                pos += nbytes
+            return tag, buf[pos:pos + length], pos + length
+
+        def to_mpint(raw_int: bytes) -> bytes:
+            val = int.from_bytes(raw_int, "big")
+            if val == 0:
+                return b""
+            out = val.to_bytes((val.bit_length() + 7) // 8, "big")
+            return (b"\x00" + out) if (out[0] & 0x80) else out
+
+        def ssh_str(data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + data
+
+        tag, seq_val, _ = read_tlv(spki_der, 0)
+        if tag != 0x30:
+            return None
+        _, _, p = read_tlv(seq_val, 0)
+        tag, bitstr, _ = read_tlv(seq_val, p)
+        if tag != 0x03 or not bitstr or bitstr[0] != 0:
+            return None
+        tag, rsa_seq, _ = read_tlv(bitstr[1:], 0)
+        if tag != 0x30:
+            return None
+        t_n, n_bytes, p2 = read_tlv(rsa_seq, 0)
+        t_e, e_bytes, _ = read_tlv(rsa_seq, p2)
+        if t_n != 0x02 or t_e != 0x02:
+            return None
+
+        bits = int.from_bytes(n_bytes, "big").bit_length()
+        wire = ssh_str(b"ssh-rsa") + ssh_str(to_mpint(e_bytes)) + ssh_str(to_mpint(n_bytes))
+        digest = hashlib.md5(wire).hexdigest()
+        fp = ":".join(digest[i:i + 2] for i in range(0, 32, 2))
+        return fp, bits
+    except Exception:
+        return None
+
+
+def write_pubkey_plist(
+    pubkey_file: pathlib.Path,
+    signed_by: str,
+    install_dir: Optional[pathlib.Path] = None,
+    out_dir: Optional[pathlib.Path] = None,
+) -> bool:
+    """Genera e instala <fp>.plist con public-key PEM completo y XML bien formado."""
+    if not pubkey_file.is_file():
+        print(f"ERROR: Clave pública no encontrada: {pubkey_file}", file=sys.stderr)
+        return False
+
+    pub_bytes = pubkey_file.read_bytes()
+    parsed = rsa_pubkey_fingerprint(pub_bytes)
+    fp = ""
+    bits = 0
+
+    if parsed is not None:
+        fp, bits = parsed
+    elif shutil.which("ssh-keygen"):
+        p1 = subprocess.run(
+            ["ssh-keygen", "-i", "-m", "PKCS8", "-f", str(pubkey_file)],
+            capture_output=True,
+        )
+        p2 = subprocess.run(
+            ["ssh-keygen", "-lf", "-", "-E", "md5"],
+            input=p1.stdout,
+            capture_output=True,
+        )
+        parts = p2.stdout.decode("utf-8", errors="replace").strip().split()
+        if parts and parts[0].isdigit():
+            bits = int(parts[0])
+        if len(parts) > 1:
+            fp = parts[1].removeprefix("MD5:")
+
+    if not fp:
+        lines = [
+            ln.strip()
+            for ln in pub_bytes.splitlines()
+            if ln.strip() and not ln.startswith(b"-----")
+        ]
+        der = base64.b64decode(b"".join(lines))
+        md5_hex = hashlib.md5(der).hexdigest()
+        fp = ":".join(md5_hex[i:i + 2] for i in range(0, 32, 2))
+        bits = bits or 4096
+
+    payload = plistlib.dumps(
+        {
+            "public-key": pub_bytes,
+            "public-key-size": bits or 4096,
+            "signature-by": signed_by,
+        },
+        fmt=plistlib.FMT_XML,
+    )
+
+    dots_name = f"{fp.replace(':', '.')}.plist"
+    colons_name = f"{fp}.plist"
+
+    if install_dir is not None:
+        install_dir.mkdir(parents=True, exist_ok=True)
+        for name in (colons_name, dots_name):
+            dst = install_dir / name
+            dst.write_bytes(payload)
+            os.chmod(dst, 0o644)
+        print(f"Clave pública {colons_name} ({dots_name}) instalada en {install_dir}")
+
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_file = out_dir / dots_name
+        out_file.write_bytes(payload)
+        os.chmod(out_file, 0o644)
+        print(f"Clave pública exportada en {out_file}")
+
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="XBPS Repodata Sanitizer & Stage Promotor")
     group = parser.add_mutually_exclusive_group(required=True)
@@ -357,9 +492,14 @@ def main() -> None:
     group.add_argument("--post", action="store_true", help="Promoción post-index de stage.plist hacia index.plist")
     group.add_argument("--verify", action="store_true", help="Validación estricta de index.plist y ausencia de stage.plist")
     group.add_argument("--prune-orphans", action="store_true", help="Elimina archivos .xbps locales y remotos que no estén en index.plist")
+    group.add_argument("--write-pubkey", action="store_true", help="Genera .plist válido de XBPS desde una clave pública PEM")
 
     parser.add_argument("--dir", default=".", help="Directorio que contiene el repodata y los .xbps (default: .)")
     parser.add_argument("--arch", default="x86_64", help="Arquitectura objetivo (default: x86_64)")
+    parser.add_argument("--pubkey-file", help="Ruta al archivo PEM de clave pública (--write-pubkey)")
+    parser.add_argument("--signed-by", default="javierc", help="Valor de signature-by (--write-pubkey)")
+    parser.add_argument("--install-dir", help="Directorio destino para instalar <fp>.plist (--write-pubkey)")
+    parser.add_argument("--out-dir", help="Directorio donde exportar <fp>.plist para release (--write-pubkey)")
 
     args = parser.parse_args()
     binpkgs_dir = pathlib.Path(args.dir).resolve()
@@ -376,6 +516,16 @@ def main() -> None:
     elif args.prune_orphans:
         prune_orphans(binpkgs_dir, args.arch)
         sys.exit(0)
+    elif args.write_pubkey:
+        if not args.pubkey_file:
+            parser.error("--write-pubkey requiere --pubkey-file")
+        ok = write_pubkey_plist(
+            pathlib.Path(args.pubkey_file),
+            args.signed_by,
+            install_dir=pathlib.Path(args.install_dir) if args.install_dir else None,
+            out_dir=pathlib.Path(args.out_dir) if args.out_dir else None,
+        )
+        sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

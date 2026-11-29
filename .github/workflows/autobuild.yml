@@ -248,28 +248,11 @@ jobs:
             chmod 600 /tmp/privkey.pem
             openssl pkey -in /tmp/privkey.pem -pubout -out /tmp/pub.pem 2>/dev/null || true
             if [ -f /tmp/pub.pem ]; then
-              kh=$(ssh-keygen -i -m PKCS8 -f /tmp/pub.pem | ssh-keygen -lf - -E md5 2>/dev/null || true)
-              fp=$(echo "$kh" | awk '{print $2}' | sed 's/^MD5://')
-              if [ -n "$fp" ]; then
-                printf '%s\n' \
-                  '<?xml version="1.0" encoding="UTF-8"?>' \
-                  '<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-                  '<plist version="1.0">' \
-                  '<dict>' \
-                  '<key>public-key</key>' \
-                  '<data>' > "/var/db/xbps/keys/${fp}.plist"
-                sed -e '1d' -e '$d' /tmp/pub.pem >> "/var/db/xbps/keys/${fp}.plist"
-                printf '%s\n' \
-                  '</data>' \
-                  '<key>public-key-size</key>' \
-                  '<integer>4096</integer>' \
-                  '<key>signature-by</key>' \
-                  "<string>${SIGNED_BY}</string>" \
-                  '</dict>' \
-                  '</plist>' >> "/var/db/xbps/keys/${fp}.plist"
-                chmod 644 "/var/db/xbps/keys/${fp}.plist"
-                echo "Clave pública ${fp}.plist instalada en /var/db/xbps/keys"
-              fi
+              python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" \
+                --write-pubkey \
+                --pubkey-file /tmp/pub.pem \
+                --signed-by "${SIGNED_BY}" \
+                --install-dir /var/db/xbps/keys || true
             fi
             rm -f /tmp/privkey.pem /tmp/pub.pem
           fi
@@ -524,27 +507,14 @@ jobs:
             chmod 600 /tmp/privkey.pem
             openssl pkey -in /tmp/privkey.pem -pubout -out /tmp/pub.pem 2>/dev/null || true
             if [ -f /tmp/pub.pem ]; then
-              kh=$(ssh-keygen -i -m PKCS8 -f /tmp/pub.pem | ssh-keygen -lf - -E md5 2>/dev/null || true)
-              fp=$(echo "$kh" | awk '{print $2}' | sed 's/^MD5://')
-              if [ -n "$fp" ]; then
-                printf '%s\n' \
-                  '<?xml version="1.0" encoding="UTF-8"?>' \
-                  '<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-                  '<plist version="1.0">' \
-                  '<dict>' \
-                  '<key>public-key</key>' \
-                  '<data>' > "/tmp/${fp}.plist"
-                sed -e '1d' -e '$d' /tmp/pub.pem >> "/tmp/${fp}.plist"
-                printf '%s\n' \
-                  '</data>' \
-                  '<key>public-key-size</key>' \
-                  '<integer>4096</integer>' \
-                  '<key>signature-by</key>' \
-                  "<string>${SIGNED_BY}</string>" \
-                  '</dict>' \
-                  '</plist>' >> "/tmp/${fp}.plist"
-                gh release upload "$REPO_TAG" "/tmp/${fp}.plist" /tmp/pub.pem --clobber --repo "$GH_REPO" 2>/dev/null || true
-              fi
+              mkdir -p /tmp/pub_export
+              python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" \
+                --write-pubkey \
+                --pubkey-file /tmp/pub.pem \
+                --signed-by "${SIGNED_BY}" \
+                --out-dir /tmp/pub_export || true
+              gh release upload "$REPO_TAG" /tmp/pub_export/*.plist /tmp/pub.pem --clobber --repo "$GH_REPO" 2>/dev/null || true
+              rm -rf /tmp/pub_export /tmp/pub.pem
             fi
             rm -f /tmp/privkey.pem
           fi
