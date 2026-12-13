@@ -56,6 +56,9 @@ jobs:
 
       - name: Build package
         run: |
+          mkdir -p /tmp/void-packages/etc/repo-keys
+          cp -f /var/db/xbps/keys/*.plist /tmp/void-packages/etc/repo-keys/ 2>/dev/null || true
+          chown -R builder:builder /tmp/void-packages/etc/repo-keys
           su - builder -c "cd /tmp/void-packages && ./xbps-src binary-bootstrap"
           su - builder -c "cd /tmp/void-packages && ./xbps-src pkg ${{ github.event.inputs.package_name }}"
 

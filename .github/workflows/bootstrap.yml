@@ -36,7 +36,7 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/void-linux/void-packages.git /tmp/void-packages
           cd /tmp/void-packages
-          REPO_URL="https://github.com/Neko-Void-Linux/neko-pkgs.git"
+          REPO_URL="${REPO_URL:-https://github.com/${{ github.repository_owner }}/neko-pkgs.git}"
           echo "Clonando plantillas desde: $REPO_URL"
           git clone "$REPO_URL" custompkgs
           cp -rf custompkgs/* srcpkgs/
@@ -74,6 +74,8 @@ jobs:
             rm -f /tmp/privkey.pem /tmp/pub.pem
           fi
           python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --pre --dir /tmp/void-packages/hostdir/binpkgs --arch x86_64 || true
+          mkdir -p /tmp/void-packages/etc/repo-keys
+          cp -f /var/db/xbps/keys/*.plist /tmp/void-packages/etc/repo-keys/ 2>/dev/null || true
           chown -R builder:builder /tmp/void-packages
 
       - name: Build Bootstrap

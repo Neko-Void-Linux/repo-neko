@@ -39,9 +39,10 @@ rm -rf /tmp/neko-pkgs
 
 echo "#nothing" >> common/build-style/none.sh
 cat << 'EOF' >> common/shlibs
-libscenefx-0.5.so scenefx-nk-0.5_1
-libQt6Pas.so.6 libqt6pas-6.2.10_1
+libscenefx-0.5.so scenefx-nk-0.5_3
+libQt6Pas.so.6 libqt6pas-6.2.10_4
 libcrypto.so.1.1 libssl1.1-1.1.1w_1
+liblsfg-vk-layer.so lsfg-vk-2026.2.0.0_1
 EOF
 
 chown -R builder:builder /tmp/void-packages
