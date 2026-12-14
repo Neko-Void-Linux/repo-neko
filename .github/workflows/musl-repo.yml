@@ -75,6 +75,12 @@ jobs:
             gh release download packages --dir . --pattern "*" --repo Neko-Void-Linux/repo-neko 2>/dev/null || \
             echo "Advertencia: El release packages no existe o está vacío. Se creará en el paso de despliegue."
           fi
+          python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" \
+            --prune-orphans \
+            --no-remote \
+            --dir . \
+            --arch x86_64-musl \
+            --templates-dir /tmp/srcpkgs || true
           rm -f *-repodata* *.sig2 *.sig
 
       - name: Build and Sign packages in Void Musl Container
