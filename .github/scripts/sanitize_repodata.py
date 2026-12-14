@@ -27,7 +27,7 @@ import struct
 import subprocess
 import sys
 import tarfile
-from typing import Dict, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 FORBIDDEN_BASE_SHLIBS: Set[str] = {
     "libc.so.6",
@@ -132,7 +132,97 @@ def sanitize_pkg_entry(pkgname: str, entry: dict) -> bool:
     return modified
 
 
-def process_repodata(binpkgs_dir: pathlib.Path, arch: str, mode: str) -> bool:
+def _parse_xbps_filename(filename: str, arch: str) -> Optional[Tuple[str, str]]:
+    """Extrae (pkgname, pkgver) de '<pkgname>-<ver>_<rev>.<arch>.xbps'."""
+    m = re.match(rf"^(.+)-([^-]+_[0-9]+)\.{re.escape(arch)}\.xbps$", filename)
+    if not m:
+        return None
+    pname, pver = m.group(1), m.group(2)
+    return pname, f"{pname}-{pver}"
+
+
+def collect_valid_pkgnames(templates_dir: pathlib.Path) -> Set[str]:
+    """Recopila nombres válidos de paquetes y subpaquetes desde neko-pkgs."""
+    valid: Set[str] = set()
+    skip = {".git", ".github", "xbps-triggers"}
+    if not templates_dir.is_dir():
+        return valid
+
+    for entry in templates_dir.iterdir():
+        if entry.name in skip:
+            continue
+        if entry.is_symlink():
+            valid.add(entry.name)
+            valid.add(f"{entry.name}-dbg")
+            continue
+        if not entry.is_dir():
+            continue
+        tpl = entry / "template"
+        if not tpl.is_file():
+            continue
+        txt = tpl.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'^pkgname=["\']?([^\s"\']+)', txt, re.M)
+        pname = m.group(1) if m else entry.name
+        valid.add(pname)
+        valid.add(f"{pname}-dbg")
+        for sm in re.finditer(r'^([A-Za-z0-9_.+-]+)_package\s*\(\)', txt, re.M):
+            sp = sm.group(1)
+            valid.add(sp)
+            valid.add(f"{sp}-dbg")
+        msub = re.search(r'^subpackages=["\']([^"\']+)["\']', txt, re.M)
+        if msub:
+            expanded = msub.group(1).replace("${pkgname}", pname).replace("${sourcepkg}", pname)
+            for sp in expanded.split():
+                valid.add(sp)
+                valid.add(f"{sp}-dbg")
+    return valid
+
+
+def resolve_valid_pkgnames(templates_dir: Optional[pathlib.Path]) -> Optional[Set[str]]:
+    """Resuelve nombres válidos con umbral mínimo de seguridad para evitar purgas por checkout vacío."""
+    if templates_dir is None:
+        return None
+    valid = collect_valid_pkgnames(templates_dir)
+    if len(valid) < 20:
+        print(
+            f"[PODA] Advertencia: {templates_dir} solo devolvió {len(valid)} paquetes; omitiendo purga por plantilla.",
+            file=sys.stderr,
+        )
+        return None
+    return valid
+
+
+def _delete_remote_asset(gh_repo: str, repo_tag: str, asset_name: str) -> None:
+    try:
+        subprocess.run(
+            ["gh", "release", "delete-asset", repo_tag, asset_name, "--yes", "--repo", gh_repo],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def process_repodata(
+    binpkgs_dir: pathlib.Path,
+    arch: str,
+    mode: str,
+    templates_dir: Optional[pathlib.Path] = None,
+) -> bool:
+    valid_pkgnames = resolve_valid_pkgnames(templates_dir) if mode == "pre" else None
+    if valid_pkgnames is not None:
+        for f in sorted(binpkgs_dir.glob(f"*.{arch}.xbps")):
+            parsed = _parse_xbps_filename(f.name, arch)
+            if parsed and parsed[0] not in valid_pkgnames:
+                print(f"[PRE] Eliminando binario huérfano sin plantilla en neko-pkgs: {f.name}")
+                for target in (f, f.with_name(f.name + ".sig2"), f.with_name(f.name + ".sig")):
+                    if target.is_file():
+                        try:
+                            target.unlink()
+                        except Exception as e:
+                            print(f"WARN: Error al borrar local {target}: {e}")
+
     repodata_file = binpkgs_dir / f"{arch}-repodata"
     if not repodata_file.is_file():
         print(f"[{mode.upper()}] Repodata {repodata_file.name} no encontrado en {binpkgs_dir}. Omitiendo.")
@@ -159,6 +249,15 @@ def process_repodata(binpkgs_dir: pathlib.Path, arch: str, mode: str) -> bool:
             promoted_count += 1
             print(f"  -> Promovido a index.plist: {pkg} ({pkgver})")
         modified = True
+
+    # 1.5. Purgar entradas de paquetes cuya plantilla ya no existe en neko-pkgs
+    if valid_pkgnames is not None:
+        removed_pkgs = [pkg for pkg in list(index_data.keys()) if pkg not in valid_pkgnames]
+        for pkg in removed_pkgs:
+            pkgver = index_data[pkg].get("pkgver", pkg)
+            del index_data[pkg]
+            modified = True
+            print(f"[{mode.upper()}] 🗑️ Eliminando del índice paquete sin plantilla: {pkg} ({pkgver})")
 
     # 2. Purgar shlib-provides del sistema en paquetes de aplicación
     purged_pkgs = []
@@ -234,13 +333,10 @@ def verify_repodata(binpkgs_dir: pathlib.Path, arch: str) -> bool:
 
     pkg_to_local = {}
     for f in local_files:
-        m = re.match(rf"^(.+)-([^-]+_[0-9]+)\.{re.escape(arch)}\.xbps$", f.name)
-        if m:
-            pname, pver = m.group(1), m.group(2)
-            pkgver = f"{pname}-{pver}"
-            if pname not in pkg_to_local:
-                pkg_to_local[pname] = []
-            pkg_to_local[pname].append((pkgver, f.name))
+        parsed = _parse_xbps_filename(f.name, arch)
+        if parsed:
+            pname, pkgver = parsed
+            pkg_to_local.setdefault(pname, []).append((pkgver, f.name))
 
     discrepancies = []
     # Comprobar que los binarios locales estén representados en index.plist
@@ -264,92 +360,140 @@ def verify_repodata(binpkgs_dir: pathlib.Path, arch: str) -> bool:
     return True
 
 
-def prune_orphans(binpkgs_dir: pathlib.Path, arch: str, delete_remote: bool = True) -> int:
+def detect_orphans_in_assets(
+    assets_file: pathlib.Path, arch: str, templates_dir: pathlib.Path
+) -> List[str]:
+    """Lista los assets .xbps cuyo paquete ya no existe en neko-pkgs."""
+    valid_pkgnames = resolve_valid_pkgnames(templates_dir)
+    if valid_pkgnames is None or not assets_file.is_file():
+        return []
+    orphans: List[str] = []
+    for raw in assets_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        name = raw.strip()
+        if not name:
+            continue
+        parsed = _parse_xbps_filename(name, arch)
+        if parsed and parsed[0] not in valid_pkgnames:
+            orphans.append(name)
+    return orphans
+
+
+def prune_orphans(
+    binpkgs_dir: pathlib.Path,
+    arch: str,
+    delete_remote: bool = True,
+    templates_dir: Optional[pathlib.Path] = None,
+) -> int:
     """
-    Elimina archivos .xbps y sus firmas que no correspondan a la versión activa registrada en index.plist.
-    Si delete_remote es True y GH_REPO / GITHUB_TOKEN están disponibles, también los elimina de GitHub Releases.
+    Elimina archivos .xbps y sus firmas que no correspondan a la versión activa
+    en index.plist o cuya plantilla haya sido eliminada de neko-pkgs.
     """
+    valid_pkgnames = resolve_valid_pkgnames(templates_dir)
     repodata_file = binpkgs_dir / f"{arch}-repodata"
-    if not repodata_file.is_file():
+    valid_pkgvers: Optional[Set[str]] = None
+
+    if repodata_file.is_file():
+        members = read_repodata_members(repodata_file)
+        if "index.plist" not in members:
+            print(f"[PODA] Archivo index.plist no encontrado dentro de {repodata_file.name}.")
+            return 0
+        index_data = load_plist_safe(members["index.plist"])
+        if valid_pkgnames is not None:
+            removed_pkgs = [pkg for pkg in list(index_data.keys()) if pkg not in valid_pkgnames]
+            if removed_pkgs:
+                for pkg in removed_pkgs:
+                    print(f"🗑️ [PODA GLOBAL] Purgando de index.plist paquete sin plantilla: {pkg}")
+                    del index_data[pkg]
+                new_members = {
+                    "index.plist": plistlib.dumps(index_data),
+                    "index-meta.plist": members.get("index-meta.plist") or plistlib.dumps({"type": 0}),
+                }
+                write_repodata_members(repodata_file, new_members)
+                try:
+                    pathlib.Path("/tmp/.repodata-repaired").touch()
+                except Exception:
+                    pass
+        valid_pkgvers = {entry.get("pkgver") for entry in index_data.values() if "pkgver" in entry}
+    elif valid_pkgnames is None:
         print(f"[PODA] Repodata {repodata_file.name} no encontrado en {binpkgs_dir}. Omitiendo.")
         return 0
-
-    members = read_repodata_members(repodata_file)
-    if "index.plist" not in members:
-        print(f"[PODA] Archivo index.plist no encontrado dentro de {repodata_file.name}.")
-        return 0
-
-    index_data = load_plist_safe(members["index.plist"])
-    valid_pkgvers = {entry.get("pkgver") for entry in index_data.values() if "pkgver" in entry}
 
     gh_repo = os.environ.get("GH_REPO")
     repo_tag = os.environ.get("REPO_TAG", "stable")
     gh_token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-
     can_delete_remote = bool(delete_remote and gh_repo and gh_token)
 
+    def _is_obsolete(pname: str, pkgver: str) -> bool:
+        if valid_pkgnames is not None and pname not in valid_pkgnames:
+            return True
+        if valid_pkgvers is not None and pkgver not in valid_pkgvers:
+            return True
+        return False
+
     pruned_count = 0
+    deleted_remote: Set[str] = set()
     local_files = list(binpkgs_dir.glob(f"*.{arch}.xbps"))
     for f in sorted(local_files):
-        m = re.match(rf"^(.+)-([^-]+_[0-9]+)\.{re.escape(arch)}\.xbps$", f.name)
-        if not m:
+        parsed = _parse_xbps_filename(f.name, arch)
+        if not parsed:
             continue
-        pname, pver = m.group(1), m.group(2)
-        pkgver = f"{pname}-{pver}"
-
-        # Si no es la versión activa registrada en index.plist
-        if pkgver not in valid_pkgvers:
+        pname, pkgver = parsed
+        if _is_obsolete(pname, pkgver):
             print(f"🗑️ [PODA GLOBAL] Versión huérfana/obsoleta detectada: {f.name}")
-            # Eliminar localmente archivo y firmas
-            for target in [f, f.with_name(f.name + ".sig2"), f.with_name(f.name + ".sig")]:
+            for target in (f, f.with_name(f.name + ".sig2"), f.with_name(f.name + ".sig")):
                 if target.is_file():
                     try:
                         target.unlink()
                     except Exception as e:
                         print(f"WARN: Error al borrar local {target}: {e}")
-
-            # Eliminar asset remoto de GitHub Release si corresponde
-            if can_delete_remote:
-                for asset in [f.name, f.name + ".sig2"]:
-                    try:
-                        subprocess.run(
-                            ["gh", "release", "delete-asset", repo_tag, asset, "--yes", "--repo", gh_repo],
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                            check=False,
-                        )
-                    except Exception:
-                        pass
+            if can_delete_remote and gh_repo:
+                for asset in (f.name, f.name + ".sig2"):
+                    _delete_remote_asset(gh_repo, repo_tag, asset)
+                    deleted_remote.add(asset)
             pruned_count += 1
 
-    # Detectar y purgar firmas huérfanas (.sig2 / .sig) sin .xbps asociado o obsoletas
     sig_files = list(binpkgs_dir.glob(f"*.{arch}.xbps.sig2")) + list(binpkgs_dir.glob(f"*.{arch}.xbps.sig"))
     for sf in sorted(sig_files):
         base_xbps_name = sf.name.rsplit(".", 1)[0]
-        m = re.match(rf"^(.+)-([^-]+_[0-9]+)\.{re.escape(arch)}\.xbps$", base_xbps_name)
-        if not m:
+        parsed = _parse_xbps_filename(base_xbps_name, arch)
+        if not parsed:
             continue
-        pname, pver = m.group(1), m.group(2)
-        pkgver = f"{pname}-{pver}"
+        pname, pkgver = parsed
         base_xbps_path = sf.with_name(base_xbps_name)
-
-        if pkgver not in valid_pkgvers or not base_xbps_path.is_file():
+        if _is_obsolete(pname, pkgver) or not base_xbps_path.is_file():
             print(f"🗑️ [PODA GLOBAL] Firma huérfana/obsoleta detectada: {sf.name}")
             try:
                 sf.unlink()
             except Exception as e:
                 print(f"WARN: Error al borrar firma local {sf}: {e}")
-            if can_delete_remote:
-                try:
-                    subprocess.run(
-                        ["gh", "release", "delete-asset", repo_tag, sf.name, "--yes", "--repo", gh_repo],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        check=False,
-                    )
-                except Exception:
-                    pass
+            if can_delete_remote and gh_repo and sf.name not in deleted_remote:
+                _delete_remote_asset(gh_repo, repo_tag, sf.name)
+                deleted_remote.add(sf.name)
             pruned_count += 1
+
+    # También purgar assets remotos eliminados localmente en --pre antes de compilar
+    if can_delete_remote and gh_repo:
+        try:
+            res = subprocess.run(
+                ["gh", "release", "view", repo_tag, "--repo", gh_repo, "--json", "assets", "--jq", ".assets[].name"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                for asset in res.stdout.splitlines():
+                    asset = asset.strip()
+                    if not asset or asset in deleted_remote:
+                        continue
+                    base = asset[:-5] if asset.endswith(".sig2") else (asset[:-4] if asset.endswith(".sig") else asset)
+                    parsed = _parse_xbps_filename(base, arch)
+                    if parsed and _is_obsolete(parsed[0], parsed[1]):
+                        print(f"🗑️ [PODA REMOTA] Eliminando asset obsoleto del release: {asset}")
+                        _delete_remote_asset(gh_repo, repo_tag, asset)
+                        deleted_remote.add(asset)
+                        pruned_count += 1
+        except Exception:
+            pass
 
     print(f"[PODA GLOBAL] ✅ Total de archivos obsoletos podados: {pruned_count}")
     return pruned_count
@@ -492,10 +636,14 @@ def main() -> None:
     group.add_argument("--post", action="store_true", help="Promoción post-index de stage.plist hacia index.plist")
     group.add_argument("--verify", action="store_true", help="Validación estricta de index.plist y ausencia de stage.plist")
     group.add_argument("--prune-orphans", action="store_true", help="Elimina archivos .xbps locales y remotos que no estén en index.plist")
+    group.add_argument("--has-orphans", action="store_true", help="Detecta si existen paquetes en assets sin plantilla activa en neko-pkgs")
     group.add_argument("--write-pubkey", action="store_true", help="Genera .plist válido de XBPS desde una clave pública PEM")
 
     parser.add_argument("--dir", default=".", help="Directorio que contiene el repodata y los .xbps (default: .)")
     parser.add_argument("--arch", default="x86_64", help="Arquitectura objetivo (default: x86_64)")
+    parser.add_argument("--templates-dir", help="Directorio neko-pkgs para podar paquetes eliminados o renombrados")
+    parser.add_argument("--assets-file", help="Archivo con listado de assets publicados (--has-orphans)")
+    parser.add_argument("--no-remote", action="store_true", help="No eliminar assets remotos en GitHub Releases")
     parser.add_argument("--pubkey-file", help="Ruta al archivo PEM de clave pública (--write-pubkey)")
     parser.add_argument("--signed-by", default="javierc", help="Valor de signature-by (--write-pubkey)")
     parser.add_argument("--install-dir", help="Directorio destino para instalar <fp>.plist (--write-pubkey)")
@@ -503,9 +651,10 @@ def main() -> None:
 
     args = parser.parse_args()
     binpkgs_dir = pathlib.Path(args.dir).resolve()
+    templates_dir = pathlib.Path(args.templates_dir).resolve() if args.templates_dir else None
 
     if args.pre:
-        process_repodata(binpkgs_dir, args.arch, "pre")
+        process_repodata(binpkgs_dir, args.arch, "pre", templates_dir=templates_dir)
         sys.exit(0)
     elif args.post:
         process_repodata(binpkgs_dir, args.arch, "post")
@@ -514,7 +663,20 @@ def main() -> None:
         success = verify_repodata(binpkgs_dir, args.arch)
         sys.exit(0 if success else 1)
     elif args.prune_orphans:
-        prune_orphans(binpkgs_dir, args.arch)
+        prune_orphans(
+            binpkgs_dir,
+            args.arch,
+            delete_remote=not args.no_remote,
+            templates_dir=templates_dir,
+        )
+        sys.exit(0)
+    elif args.has_orphans:
+        if not args.assets_file or templates_dir is None:
+            parser.error("--has-orphans requiere --assets-file y --templates-dir")
+        orphans = detect_orphans_in_assets(pathlib.Path(args.assets_file), args.arch, templates_dir)
+        if orphans:
+            print(f"Paquetes huérfanos sin plantilla en neko-pkgs: {', '.join(orphans)}")
+        print(f"has_orphans:{'true' if orphans else 'false'}")
         sys.exit(0)
     elif args.write_pubkey:
         if not args.pubkey_file:

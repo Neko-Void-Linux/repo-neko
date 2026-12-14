@@ -61,6 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       pkgs: ${{ steps.detect.outputs.pkgs }}
+      has_orphans: ${{ steps.detect.outputs.has_orphans }}
     steps:
       - name: Checkout scripts de detección
         uses: actions/checkout@v4
@@ -101,12 +102,19 @@ jobs:
             pkgs=$(echo "$out" | sed -n 's/^pkgs://p')
           fi
           echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
-          [ -n "$pkgs" ] || echo "Todos los binarios están al día. El build se omitirá."
+          has_orphans=false
+          if [ "${{ inputs.prune }}" != "false" ]; then
+            orph_out=$(python3 .github/scripts/sanitize_repodata.py --has-orphans --assets-file assets.txt --arch "$ARCH" --templates-dir neko-pkgs || true)
+            echo "$orph_out"
+            [ "$(echo "$orph_out" | sed -n 's/^has_orphans://p')" = "true" ] && has_orphans=true
+          fi
+          echo "has_orphans=$has_orphans" >> "$GITHUB_OUTPUT"
+          [ -n "$pkgs" ] || [ "$has_orphans" = "true" ] || echo "Todos los binarios están al día. El build se omitirá."
 
   build:
     name: Compilar y publicar (glibc)
     needs: check
-    if: needs.check.outputs.pkgs != '' || inputs.sync_only == true || inputs.sync_only == 'true'
+    if: needs.check.outputs.pkgs != '' || needs.check.outputs.has_orphans == 'true' || inputs.sync_only == true || inputs.sync_only == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     container:
@@ -258,7 +266,9 @@ jobs:
           fi
 
           # Indexar binarios locales para resolución de dependencias por xbps-src
-          python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --pre --dir . --arch "$ARCH" || true
+          templates_flag=""
+          [ "${{ inputs.prune }}" != "false" ] && templates_flag="--templates-dir $GITHUB_WORKSPACE/neko-pkgs"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" --pre --dir . --arch "$ARCH" $templates_flag || true
           if ls *.xbps 1>/dev/null 2>&1; then
             chown -R builder:builder .
             sudo -u builder xbps-rindex -a ./*.xbps >/dev/null 2>&1 || true
@@ -569,7 +579,8 @@ jobs:
             python3 "$GITHUB_WORKSPACE/.github/scripts/sanitize_repodata.py" \
               --prune-orphans \
               --dir void-packages/hostdir/binpkgs \
-              --arch "$ARCH" || true
+              --arch "$ARCH" \
+              --templates-dir "$GITHUB_WORKSPACE/neko-pkgs" || true
           fi
 
           echo "Ejecutando verificación estricta de repodata e index.plist..."
