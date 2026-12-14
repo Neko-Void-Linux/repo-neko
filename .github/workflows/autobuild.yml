@@ -268,6 +268,9 @@ jobs:
       - name: Bootstrap x86_64
         shell: bash
         run: |
+          mkdir -p void-packages/etc/repo-keys
+          cp -f /var/db/xbps/keys/*.plist void-packages/etc/repo-keys/ 2>/dev/null || true
+          chown -R builder:builder void-packages/etc/repo-keys
           for attempt in 1 2 3; do
             if sudo -Eu builder bash -c 'set -o pipefail; cd void-packages && ./xbps-src binary-bootstrap 2>&1 | tail -n 20'; then
               mkdir -p void-packages/masterdir-x86_64/var/db/xbps/keys

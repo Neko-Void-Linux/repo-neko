@@ -128,6 +128,9 @@ jobs:
             rm -f "$FAILED_FILE"
 
             if [ "$SYNC_ONLY" != "true" ] && [ -n "$PACKAGES" ]; then
+              mkdir -p /void-packages/etc/repo-keys
+              cp -f /var/db/xbps/keys/*.plist /void-packages/etc/repo-keys/ 2>/dev/null || true
+              chown -R builder:builder /void-packages/etc/repo-keys
               chroot --userspec=builder:builder / bash -c "cd /void-packages && ./xbps-src binary-bootstrap"
               mkdir -p /void-packages/masterdir-x86_64-musl/var/db/xbps/keys
               cp -f /var/db/xbps/keys/*.plist /void-packages/masterdir-x86_64-musl/var/db/xbps/keys/ 2>/dev/null || true
