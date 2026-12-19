@@ -1,4 +1,4 @@
-name: (ROLLING)  Repo Updater
+name: (ROLLING) Repo Updater
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ on:
 
 permissions:
   contents: write
-  
+
 jobs:
   build:
     runs-on: ubuntu-22.04
@@ -82,7 +82,19 @@ jobs:
           
           if [ "${{ inputs.migrate_sf }}" = "true" ] && [ -n "$SFTP_USER" ] && [ -n "$SSHPASS" ]; then
             echo "Descargando estado base desde SourceForge..."
-            sshpass -e rsync -avz --delete -e "ssh -o StrictHostKeyChecking=no" ${SFTP_USER}@frs.sourceforge.net:/home/frs/project/neko-void/repo/ . || echo "Advertencia: Fallo al descargar desde SF, continuando con carpeta vacía."
+            SSH_OPTS="ssh -p 22 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=30 -o ServerAliveInterval=15"
+            SUCCESS=0
+            for i in 1 2 3; do
+              if sshpass -e rsync -avz --delete -e "$SSH_OPTS" "${SFTP_USER}@frs.sourceforge.net:/home/frs/project/neko-void/repo/" .; then
+                SUCCESS=1
+                break
+              fi
+              echo "Intento $i/3 fallido al descargar desde SF. Reintentando en 15s..."
+              sleep 15
+            done
+            if [ "$SUCCESS" -eq 0 ]; then
+              echo "Advertencia: Fallo al descargar desde SF tras 3 intentos, continuando con carpeta vacía."
+            fi
           else
             echo "Descargando estado base desde GitHub Releases..."
             gh release download stable --dir . --pattern "*" --repo "${{ github.repository }}" || \
@@ -225,11 +237,24 @@ jobs:
             echo "Credenciales SFTP no configuradas (secrets SFTP_USERNAME / SFTP_PASSWORD vacíos). Saltando sincronización con SourceForge."
           else
             echo "Sincronizando estado final hacia SourceForge..."
-            # La bandera --delete asegura que SourceForge sea un espejo exacto de lo que se acaba de subir a GitHub
-            sshpass -e rsync -avz --delete -e "ssh -o StrictHostKeyChecking=no" . ${SFTP_USER}@frs.sourceforge.net:/home/frs/project/neko-void/repo/
+            SSH_OPTS="ssh -p 22 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=password -o PubkeyAuthentication=no -o ConnectTimeout=30 -o ServerAliveInterval=15"
+            SUCCESS=0
+            for i in 1 2 3; do
+              # La bandera --delete asegura que SourceForge sea un espejo exacto de lo que se acaba de subir a GitHub
+              if sshpass -e rsync -avz --delete -e "$SSH_OPTS" . "${SFTP_USER}@frs.sourceforge.net:/home/frs/project/neko-void/repo/"; then
+                SUCCESS=1
+                break
+              fi
+              echo "Intento $i/3 fallido al sincronizar con SourceForge. Reintentando en 15s..."
+              sleep 15
+            done
+            if [ "$SUCCESS" -eq 0 ]; then
+              echo "::error::Fallo la sincronización con SourceForge tras 3 intentos."
+              exit 1
+            fi
           fi
 
-      - name: Compress and upload to Hugging Face 
+      - name: Compress and upload to Hugging Face
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
