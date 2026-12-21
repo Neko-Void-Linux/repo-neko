@@ -249,8 +249,7 @@ jobs:
               sleep 15
             done
             if [ "$SUCCESS" -eq 0 ]; then
-              echo "::error::Fallo la sincronización con SourceForge tras 3 intentos."
-              exit 1
+              echo "::warning::Fallo la sincronización con SourceForge tras 3 intentos (espejo secundario)."
             fi
           fi
 
